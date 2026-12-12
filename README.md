@@ -20,3 +20,14 @@ Associate, Professional ve Expert seviyeleri resmi Cisco sınav blueprint'leriyl
 Foundational seviyesi, resmi bir sınav blueprint'i olmadığı için NetAcad eğitim taslağı olarak tutulur.
 
 İlerleme ve wiki notları tarayıcının `localStorage`'ında saklanır.
+
+## Testler
+
+Derleme veya paket kurulumu gerekmez (Node.js 18+ yeter):
+
+```bash
+node --test tests/*.test.mjs
+```
+
+- `tests/modules.test.mjs` — tarayıcıya giden JS modüllerinde sözdizimi hatası veya tarayıcının çözemeyeceği `import "firebase/app"` gibi satırlar var mı
+- `tests/sync.test.mjs` — yerel (localStorage) ve bulut (Firestore) verisinin kayıpsız birleştirilmesi

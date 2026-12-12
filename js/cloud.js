@@ -16,6 +16,7 @@ import {
   query, where, updateDoc, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-firestore.js";
 import { firebaseConfig } from "./firebase-config.js";
+import { mergeWikis, mergeProgress, readLocalWikis, writeLocalWiki } from "./sync.js";
 
 const app = initializeApp(firebaseConfig);
 const db  = getFirestore(app);
@@ -49,34 +50,62 @@ function loadProgressLocal(certId) {
 }
 
 // ─── Önyükleme: bir cert için tüm wiki + progress'i çek ────
+// Buluttaki veri yereldekiyle BİRLEŞTİRİLİR (bkz. sync.js): bulut çalışmazken
+// yerelde yazılan notlar/ilerleme kaybolmaz, buluta yüklenir.
 export async function preloadCert(certId) {
   // Progress — hata/timeout durumunda localStorage'a dön
+  const localDone = loadProgressLocal(certId);
   try {
     const pSnap = await withTimeout(getDoc(doc(db, "progress", certId)));
-    const done  = pSnap.exists() ? (pSnap.data().done || {}) : {};
-    progressCache.set(certId, done);
-    saveProgressLocal(certId, done);    // index.html için de sync'le
+    const cloudDone = pSnap.exists() ? (pSnap.data().done || {}) : {};
+    const { merged, upload } = mergeProgress(localDone, cloudDone);
+    progressCache.set(certId, merged);
+    saveProgressLocal(certId, merged);    // index.html için de sync'le
+    if (upload) {
+      setDoc(doc(db, "progress", certId), { done: merged }, { merge: true })
+        .catch(e => console.error("progress yüklenemedi (upload):", e));
+    }
   } catch (e) {
     console.warn("progress yüklenemedi:", e.message);
-    progressCache.set(certId, loadProgressLocal(certId));
+    progressCache.set(certId, localDone);
   }
 
   // Wiki dokümanları — bu cert'e ait tüm notları çek
+  const local = readLocalWikis(localStorage, certId);
+  let cloud = null;
   try {
     const q    = query(collection(db, "wikis"), where("certId", "==", certId));
     const snap = await withTimeout(getDocs(q));
+    cloud = {};
     snap.forEach(d => {
       const data = d.data();
-      wikiCache.set(d.id, data.content || "");
+      const subId = data.subId || d.id.slice(certId.length + 2);
+      let ts = null;
       if (data.updatedAt) {
-        const ms = data.updatedAt.toMillis
-          ? data.updatedAt.toMillis()
-          : Date.parse(data.updatedAt);
-        wikiTsCache.set(d.id, ms);
+        ts = data.updatedAt.toMillis ? data.updatedAt.toMillis() : Date.parse(data.updatedAt);
       }
+      cloud[subId] = { content: data.content || "", ts };
     });
   } catch (e) {
     console.warn("wiki'ler yüklenemedi:", e.message);
+  }
+
+  // Bulut okunamadıysa yereldekini göster (eskiden boş görünüyordu).
+  const { merged, upload, backup } = cloud
+    ? mergeWikis(local, cloud)
+    : { merged: local, upload: [], backup: [] };
+
+  for (const [subId, w] of Object.entries(merged)) {
+    const k = wkey(certId, subId);
+    wikiCache.set(k, w.content);
+    if (w.ts) wikiTsCache.set(k, w.ts);
+  }
+  // Bulut kazandı ama yerelde farklı bir sürüm vardı → silme, yedekle.
+  for (const subId of backup) {
+    try { localStorage.setItem(`wiki_bak_${certId}__${subId}`, local[subId].content); } catch {}
+  }
+  for (const subId of upload) {
+    saveWiki(certId, subId, merged[subId].content, merged[subId].ts);
   }
 }
 
@@ -89,10 +118,12 @@ export function getLastSavedTs(certId, subId) {
   return wikiTsCache.get(wkey(certId, subId)) || null;
 }
 
-export async function saveWiki(certId, subId, content) {
+export async function saveWiki(certId, subId, content, ts = Date.now()) {
   const k = wkey(certId, subId);
   wikiCache.set(k, content);
-  wikiTsCache.set(k, Date.now());
+  wikiTsCache.set(k, ts);
+  // Her zaman yerel kopya da tut: bulut yazması başarısız olursa not kaybolmaz.
+  writeLocalWiki(localStorage, certId, subId, content, ts);
   try {
     await setDoc(doc(db, "wikis", k), {
       certId, subId, content,
